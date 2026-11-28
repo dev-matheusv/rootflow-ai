@@ -81,6 +81,9 @@ jobs:
             ${{ runner.os }}-nuget-
 
       - name: Restore
+        env:
+          # RF-30: private Root.IA feed (secret with read:packages).
+          ROOTIA_PACKAGES_TOKEN: ${{ secrets.ROOTIA_PACKAGES_TOKEN }}
         run: dotnet restore RootFlow.sln -p:RestoreDisableParallel=true -m:1
 
       - name: Build
