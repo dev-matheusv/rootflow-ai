@@ -1,22 +1,36 @@
-using System.Net.Http.Json;
-using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Root.Ia.Embeddings;
+using Root.Ia.Models;
+using Root.Ia.OpenAI;
 using RootFlow.Application.Abstractions.AI;
 using RootFlow.Infrastructure.Configuration;
+using OpenAiOptions = RootFlow.Infrastructure.Configuration.OpenAiOptions;
+using RootIaOpenAiOptions = Root.Ia.OpenAI.OpenAiOptions;
 
 namespace RootFlow.Infrastructure.AI;
 
+/// <summary>
+/// RF-30: <see cref="IEmbeddingService"/> over <c>Root.Ia.OpenAI</c>. Same model
+/// (<see cref="OpenAiOptions.EmbeddingModel"/>, text-embedding-3-small), same batches of 100, no dimensions override,
+/// so stored vectors stay compatible and nothing needs reindexing.
+/// </summary>
 public sealed class OpenAiEmbeddingService : IEmbeddingService
 {
     private const int EmbeddingBatchSize = 100;
 
     private readonly HttpClient _httpClient;
     private readonly OpenAiOptions _options;
+    private readonly ILogger<OpenAiEmbeddingGenerator> _logger;
 
-    public OpenAiEmbeddingService(HttpClient httpClient, IOptions<OpenAiOptions> options)
+    public OpenAiEmbeddingService(
+        HttpClient httpClient,
+        IOptions<OpenAiOptions> options,
+        ILogger<OpenAiEmbeddingGenerator> logger)
     {
         _httpClient = httpClient;
         _options = options.Value;
+        _logger = logger;
     }
 
     public async Task<float[]> GenerateEmbeddingAsync(string text, CancellationToken cancellationToken = default)
@@ -36,52 +50,19 @@ public sealed class OpenAiEmbeddingService : IEmbeddingService
 
         EnsureConfigured();
 
-        var allEmbeddings = new List<float[]>(inputs.Count);
-
-        for (var offset = 0; offset < inputs.Count; offset += EmbeddingBatchSize)
-        {
-            var batch = inputs
-                .Skip(offset)
-                .Take(EmbeddingBatchSize)
-                .ToArray();
-
-            var batchEmbeddings = await SendEmbeddingBatchAsync(batch, cancellationToken);
-            allEmbeddings.AddRange(batchEmbeddings);
-        }
-
-        return allEmbeddings;
-    }
-
-    private async Task<IReadOnlyList<float[]>> SendEmbeddingBatchAsync(
-        IReadOnlyList<string> inputs,
-        CancellationToken cancellationToken)
-    {
-        using var response = await _httpClient.PostAsJsonAsync(
-            "embeddings",
-            new
+        var generator = new OpenAiEmbeddingGenerator(
+            _httpClient,
+            new RootIaOptions { Mode = AiProvider.OpenAI, ApiKey = _options.ApiKey },
+            new RootIaOpenAiOptions
             {
-                model = _options.EmbeddingModel,
-                input = inputs
+                BaseUrl = _options.BaseUrl,
+                EmbeddingModel = _options.EmbeddingModel,
+                EmbeddingBatchSize = EmbeddingBatchSize,
             },
-            cancellationToken);
+            _logger);
 
-        response.EnsureSuccessStatusCode();
-
-        await using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        using var document = await JsonDocument.ParseAsync(responseStream, cancellationToken: cancellationToken);
-
-        var data = document.RootElement.GetProperty("data")
-            .EnumerateArray()
-            .OrderBy(x => x.GetProperty("index").GetInt32())
-            .ToArray();
-
-        var embeddings = new List<float[]>(data.Length);
-        foreach (var item in data)
-        {
-            embeddings.Add(item.GetProperty("embedding").EnumerateArray().Select(x => x.GetSingle()).ToArray());
-        }
-
-        return embeddings;
+        var result = await generator.GenerateAsync(inputs, EmbeddingPurpose.Document, cancellationToken);
+        return result.Vectors;
     }
 
     private void EnsureConfigured()
